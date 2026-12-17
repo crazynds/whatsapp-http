@@ -6,6 +6,7 @@ import {
   handleLidMappingUpdate,
   storeHistory,
   notifyPaired,
+  isForwardable,
 } from "./webhook";
 import log from "../lib/logger";
 import path from "path";
@@ -153,29 +154,16 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         const a = await webhookHandler(
           clientModel,
           waService,
-          messages
-            .filter((message) => {
-              return (
-                message.status !== 0 &&
-                message.key.remoteJid &&
-                message.key.id &&
-                message.key.remoteJid != "status@broadcast"
+          messages.filter((message) => {
+            const supported = isForwardable(message);
+            // Registra o que não vira webhook, para nenhuma mensagem sumir
+            // sem rastro (protocolMessage/reações/recibos são esperados aqui).
+            if (!supported)
+              log.http(
+                `${clientId} - mensagem sem webhook (from ${message.key.remoteJid}, fromMe=${message.key.fromMe}, tipo=${Object.keys(message.message ?? {}).join(",") || "vazio"})`,
               );
-            })
-            .filter((message) => {
-              const supported =
-                message.message?.audioMessage ||
-                (message.message?.extendedTextMessage
-                  ? (message.message.extendedTextMessage.text ?? "")
-                  : (message.message?.conversation ?? ""));
-              // Registra o que não vira webhook, para nenhuma mensagem sumir
-              // sem rastro (protocolMessage/reações/recibos são esperados aqui).
-              if (!supported)
-                log.http(
-                  `${clientId} - mensagem sem webhook (from ${message.key.remoteJid}, fromMe=${message.key.fromMe}, tipo=${Object.keys(message.message ?? {}).join(",") || "vazio"})`,
-                );
-              return supported;
-            }),
+            return supported;
+          }),
           [],
         );
       });

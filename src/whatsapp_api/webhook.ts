@@ -281,8 +281,8 @@ export async function storeHistory(
       const caption = found?.media.caption as string | undefined;
       const messageTimestamp = Number(message.messageTimestamp);
       return {
+        id: `${clientId}:${message.key.id}`,
         clientId,
-        messageId: message.key.id as string,
         messageTimestamp,
         message: JSON.stringify({
           key: message.key,
@@ -361,10 +361,7 @@ export async function sendStoredHistory(
       });
       // Carregado uma vez só: a fila de entrega passa a ser a dona do lote.
       await SyncedHistory.destroy({
-        where: {
-          clientId,
-          messageId: batch.map((message) => message.id),
-        },
+        where: { id: batch.map((message) => `${clientId}:${message.id}`) },
       });
     } catch (error) {
       log.warn("Failed to notify webhook of history:", error);

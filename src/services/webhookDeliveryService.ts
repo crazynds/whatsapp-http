@@ -2,13 +2,38 @@ import { Op } from "@sequelize/core";
 import log from "../lib/logger";
 import PendingWebhook from "../models/pendingWebhook";
 
-const MAX_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 5 * 60 * 1000;
 const RETRY_LOOP_INTERVAL_MS = 30 * 1000;
+const MINUTE_MS = 60 * 1000;
+
+/** Eventos que perdem o sentido com o tempo (ex: desconexão) desistem cedo. */
+const MAX_EVENT_ATTEMPTS = 3;
+/** Mensagens são guardadas por uma semana: o backend fora do ar não as perde. */
+const MESSAGE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
+/** Espera entre tentativas; a última se repete. */
+const RETRY_DELAYS_MS = [5, 15, 30, 60, 180].map((m) => m * MINUTE_MS);
+/** Depois disto a mensagem segue como histórico, para não ser respondida tarde. */
+const STALE_AFTER_MS = 6 * 60 * MINUTE_MS;
+
+/** Marca como histórico as mensagens de um payload atrasado. */
+function markAsHistory(payload: string): string {
+  const data = JSON.parse(payload);
+  for (const entry of data.entry ?? [])
+    for (const change of entry.changes ?? [])
+      for (const message of change.value?.messages ?? []) message.history = true;
+  return JSON.stringify(data);
+}
+
+function hasMessages(payload: string): boolean {
+  return JSON.parse(payload).entry?.some((entry: any) =>
+    entry.changes?.some((change: any) => change.value?.messages?.length),
+  );
+}
 
 async function attemptSend(row: InstanceType<typeof PendingWebhook>) {
   const webhookUrl = row.get("webhookUrl") as string;
-  const payload = row.get("payload") as string;
+  let payload = row.get("payload") as string;
+  const age = Date.now() - new Date(row.get("createdAt") as Date).getTime();
+  if (age > STALE_AFTER_MS) payload = markAsHistory(payload);
   try {
     const res = await fetch(webhookUrl, {
       method: "POST",
@@ -30,7 +55,10 @@ async function attemptSend(row: InstanceType<typeof PendingWebhook>) {
   }
 
   const attempts = (row.get("attempts") as number) + 1;
-  if (attempts >= MAX_ATTEMPTS) {
+  const giveUp = hasMessages(payload)
+    ? age >= MESSAGE_MAX_AGE_MS
+    : attempts >= MAX_EVENT_ATTEMPTS;
+  if (giveUp) {
     log.error(
       `Webhook descartado após ${attempts} tentativas (url: ${webhookUrl})`,
     );
@@ -39,7 +67,10 @@ async function attemptSend(row: InstanceType<typeof PendingWebhook>) {
   }
   row.set({
     attempts,
-    nextAttemptAt: new Date(Date.now() + RETRY_DELAY_MS),
+    nextAttemptAt: new Date(
+      Date.now() +
+        RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length) - 1],
+    ),
   });
   await row.save();
   return false;
@@ -65,12 +96,22 @@ export async function deliverWebhook(
   return attemptSend(row);
 }
 
+let retrying = false;
+
 async function retryDueWebhooks() {
-  const rows = await PendingWebhook.findAll({
-    where: { nextAttemptAt: { [Op.lte]: new Date() } },
-  });
-  for (const row of rows) {
-    await attemptSend(row);
+  // Com o backend fora, a fila cresce e uma rodada passa dos 30s do loop.
+  if (retrying) return;
+  retrying = true;
+  try {
+    const rows = await PendingWebhook.findAll({
+      where: { nextAttemptAt: { [Op.lte]: new Date() } },
+      order: [["id", "ASC"]],
+    });
+    for (const row of rows) {
+      await attemptSend(row);
+    }
+  } finally {
+    retrying = false;
   }
 }
 

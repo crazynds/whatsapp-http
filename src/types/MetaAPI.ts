@@ -66,6 +66,9 @@ export interface WhatsAppMessage {
   // marcada como fromMe. O backend distingue as duas checando se o ID já foi
   // registrado como enviado por ele mesmo.
   from_me?: boolean;
+  // true quando vem do histórico sincronizado (ou de uma entrega muito
+  // atrasada): o backend só guarda a mensagem, não responde.
+  history?: boolean;
 
   // 🔹 Contexto (respostas, reações)
   context?: {
@@ -94,6 +97,13 @@ export interface WhatsAppMessage {
           filesize?: number | null;
         };
       };
+  // Arquivo embutido (whatshttp); a Meta usa os campos por tipo, abaixo.
+  media?: {
+    mimetype: string;
+    data: string;
+    filename?: string | null;
+    filesize?: number | null;
+  };
   image?: WhatsAppMedia;
   video?: WhatsAppMedia;
   audio?: WhatsAppMedia;

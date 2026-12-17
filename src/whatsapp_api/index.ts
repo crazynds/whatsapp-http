@@ -53,7 +53,7 @@ export async function sendMessage(
   const client = clients[clientId ?? ""];
   if (!client) throw "Client not found";
   if (!message && !mediaPath) return;
-  await client.sendMessage(
+  return await client.sendMessage(
     chatId,
     message,
     mediaPath,
@@ -62,6 +62,16 @@ export async function sendMessage(
     simulateTyping,
     fileName
   );
+}
+
+export async function profilePictureUrl(
+  model: Model<any, any>,
+  chatId: string
+) {
+  const clientId = model.get("clientId") as string | null;
+  const client = clients[clientId ?? ""];
+  if (!client) throw "Client not found";
+  return await client.profilePictureUrl(chatId);
 }
 
 export async function setTyping(

@@ -109,6 +109,8 @@ export class WhatsappService {
    */
   private static readonly MAX_QR_CYCLES = 3;
   private qrCycles = 0;
+  /** Até quanto para trás o histórico sincronizado é repassado ao webhook. */
+  private static readonly HISTORY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 
   constructor(sessionId: string) {
     this.sessionId = sessionId;
@@ -374,7 +376,21 @@ export class WhatsappService {
         messages: newMessages,
         syncType,
       }) => {
-        //console.log(newChats, newContacts, newMessages, syncType);
+        // Histórico que o celular manda ao parear (e em algumas reconexões):
+        // cobre o que se perdeu enquanto a sessão não existia.
+        const since = Date.now() / 1000 - WhatsappService.HISTORY_WINDOW_SECONDS;
+        const recent = newMessages.filter(
+          (msg) => Number(msg.messageTimestamp) >= since,
+        );
+        if (!recent.length) return;
+        for (const msg of recent) {
+          const content = normalizeMessageContent(msg.message);
+          if (content) msg.message = content;
+        }
+        logger.info(
+          `${this.sessionId} - histórico: ${recent.length} mensagem(ns) da última semana (tipo ${syncType})`,
+        );
+        if ("history" in this.callbacks) this.callbacks["history"](recent);
       },
     );
     this.sock.ev.on("creds.update", (creds) => {
@@ -460,6 +476,11 @@ export class WhatsappService {
   ) {
     this.callbacks["message"] = callback;
   }
+  public onHistory(
+    callback: (messages: BaileysEventMap["messaging-history.set"]["messages"]) => void,
+  ) {
+    this.callbacks["history"] = callback;
+  }
   public onLidMapping(
     callback: (arg: BaileysEventMap["lid-mapping.update"]) => void,
   ) {
@@ -506,8 +527,10 @@ export class WhatsappService {
     }
 
     const content = this.buildMessageContent(message, mediaPath, mimetype, isVoice, fileName);
-    await this.sock.sendMessage(jid, content);
+    const sent = await this.sock.sendMessage(jid, content);
     if (simulateTyping) this.sock.sendPresenceUpdate("unavailable");
+    // É o id que os recibos de entrega e leitura citam depois.
+    return sent?.key.id ?? null;
   }
 
   /**
@@ -624,6 +647,22 @@ export class WhatsappService {
   // public async listActiveChats(): Promise<ChatInfo[]> {
 
   // }
+
+  /**
+   * URL (temporária, no CDN do WhatsApp) da foto de perfil do contato. "" quando
+   * não há foto ou a privacidade dele não deixa ver.
+   */
+  public async profilePictureUrl(to: string): Promise<string> {
+    if (!this.sock) throw new Error("Socket não inicializado");
+    const jid = to.includes("@") ? to : `${to}@s.whatsapp.net`;
+    try {
+      return (await this.sock.profilePictureUrl(jid, "preview", 5_000)) ?? "";
+    } catch (error) {
+      const status = (error as Boom)?.output?.statusCode ?? (error as any)?.data;
+      if (status === 401 || status === 404) return "";
+      throw error;
+    }
+  }
 
   public async checkNumber(number: string) {
     if (!this.sock) throw new Error("Socket não inicializado");

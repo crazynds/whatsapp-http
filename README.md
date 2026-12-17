@@ -12,6 +12,7 @@ A Docker container that provides a RESTful API for WhatsApp Web, enabling easy i
 - 📁 Media support (images, documents, audio, video)
 - 🔄 Multiple client sessions support
 - 📊 Webhook notifications for incoming messages
+- 🕘 Recent history forwarding (last 7 days) after pairing or reconnecting
 - 📝 Fully documented REST API with Swagger
 - 🐳 Easy Docker deployment
 - 🔒 Session persistence
@@ -76,14 +77,23 @@ When a webhook URL is configured, the server will send HTTP POST requests with t
                 "pushName": $senderDisplayName,
                 "id": $messageId,
                 "timestamp": $timestamp,
-                "type": "text",
+                "from_me": $sentByThisAccount,
+                "history": true, // only on history or very late deliveries
+                "type": "text|image|video|document|sticker|audio64",
                 "text": {
-                  "body": $message_content,
-                  "audio64":{
+                  "body": $message_content_or_caption,
+                  "audio": { // only when type is "audio64" (no "body" then)
                     "data": $base64_audio,
                     "mimetype": $mime_type,
                     "filesize": $filesize,
+                    "filename": $filename
                   }
+                },
+                "media": { // only for image, video, document and sticker
+                  "data": $base64_file,
+                  "mimetype": $mime_type,
+                  "filesize": $filesize,
+                  "filename": $filename
                 },
                 "context": {
                   "group_id": $group_id,
@@ -121,6 +131,38 @@ When a webhook URL is configured, the server will send HTTP POST requests with t
   ]
 }
 ```
+
+#### Media
+
+Images, videos, documents and stickers come in `media`, with the caption (if
+any) in `text.body`. Audio comes in `text.audio` with `type: "audio64"`.
+
+- `data` is empty when the file is larger than 16 MB or the download fails; the
+  message is still delivered.
+- `filename` is empty when WhatsApp does not provide one.
+- View-once media is never downloaded or stored.
+
+#### History
+
+WhatsApp sends part of the chat history when a device is paired (and on some
+reconnections). Messages from the last 7 days are forwarded to the webhook with
+`history: true`, so your backend can store them **without replying**.
+
+- Sent in batches of up to 50 messages, oldest first within each sync.
+- Group chats and status updates are not included.
+- Files are not downloaded: they arrive as `type: "text"` with a marker
+  (`[Imagem]`, `[Vídeo]`, `[Documento]`, `[Figurinha]` or `[Áudio]`) followed by
+  the caption.
+- The same message may arrive more than once: deduplicate by `id`.
+
+#### Delivery retries
+
+If the webhook call fails, it is stored and retried after 5, 15, 30, 60 and then
+every 180 minutes.
+
+- Payloads with messages are kept for 7 days. After 6 hours of delay they are
+  delivered with `history: true`.
+- Other events are dropped after 3 attempts.
 
 #### LID (unknown phone number)
 
@@ -167,7 +209,7 @@ When this happens, the server does **not** invent a fake phone number. Instead:
 }
 ```
 
-There is no message queue/retry involved on the server's side — a lid that
+The server does not retry resolving a lid — a lid that
 never resolves simply keeps sending messages marked with `lid` (and `from`
 empty) indefinitely; it's up to the consumer to decide how to handle that
 (e.g. not creating a "phone number" record until it's resolved).
@@ -208,11 +250,25 @@ If you are familiar with the Meta API, you will notice that the payload is very 
 We will try to maintain compatibility with the Meta API in the future updates so you don't have to worry about.
 
 #### Status Values
+
+Statuses are only reported for messages sent by this account.
+
 - `sent`: Message was sent by the server.
 - `delivered`: Message was delivered to the recipient's device.
 - `read`: Message was read by the recipient.
 - `error`: There was an error when sending the message.
 
+
+### Sending a message
+
+`POST /api/message/chat/{chatId}?clientId=...` responds with `{ "id": $messageId }`
+(`null` if WhatsApp returned none). Delivery and read statuses refer to this id.
+
+### Profile picture
+
+`GET /api/message/chat/{chatId}/picture?clientId=...` responds with
+`{ "url": $url }`. The URL is temporary (hosted on WhatsApp's CDN) and empty when
+there is no picture or the contact's privacy settings hide it.
 
 ### Environment Variables
 

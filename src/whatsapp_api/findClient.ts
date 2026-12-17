@@ -1,7 +1,11 @@
 import { findOrCreateClient } from "../models/client";
 import { clients, deleteClient } from ".";
 import QRCode from "qrcode";
-import { webhookHandler, handleLidMappingUpdate } from "./webhook";
+import {
+  webhookHandler,
+  handleLidMappingUpdate,
+  historyHandler,
+} from "./webhook";
 import log from "../lib/logger";
 import path from "path";
 import { WhatsappService } from "../services/WhatsappService";
@@ -99,7 +103,11 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         await clientModel.save();
       });
       waService.onUpdate(async (messages) => {
-        const a = await webhookHandler(clientModel, waService, [], messages);
+        // Só recibo do que nós enviamos: atualização sem status viraria "falhou".
+        const receipts = messages.filter(
+          (message) => message.key.fromMe && message.update.status != null,
+        );
+        const a = await webhookHandler(clientModel, waService, [], receipts);
         // messages.forEach(async (message) => {
         //   switch (message.update.keepInChat) {
         //   case MessageAck.ACK_ERROR:
@@ -119,6 +127,9 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         //     break;
         // }
         // })
+      });
+      waService.onHistory(async (messages) => {
+        await historyHandler(clientModel, waService, messages);
       });
       waService.onLidMapping(async (mapping) => {
         await handleLidMappingUpdate(clientModel, mapping);

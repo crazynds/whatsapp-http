@@ -8,7 +8,11 @@ import {
   WhatsAppStatus,
   WhatsAppWebhookPayload,
 } from "../types/MetaAPI";
-import { downloadMediaMessage, WAMessage } from "baileys";
+import {
+  downloadMediaMessage,
+  normalizeMessageContent,
+  WAMessage,
+} from "baileys";
 import logger from "../lib/logger";
 import { revWhatsAppId } from "./formatNumbers";
 import { WhatsappService } from "../services/WhatsappService";
@@ -38,31 +42,60 @@ function formatStatus(messageAck: any): WhatsAppStatus {
   };
 }
 
-async function downloadMedia(message: WAMessage) {
-  if (!message.message?.audioMessage)
-    return {
-      data: "",
-      mimetype: "",
-      filesize: 0,
-      filename: "",
-    };
-  const buffer = await downloadMediaMessage(message, "buffer", {});
-  const base64Audio = buffer.toString("base64");
-  const mimetype = message.message.audioMessage.mimetype || "audio/ogg";
-  var fileSize = message.message.audioMessage.fileLength || buffer.length;
-  if (typeof fileSize == "object") {
-    try {
-      fileSize = Number(fileSize);
-    } catch (e) {
-      fileSize = 0;
+/** Acima disto o arquivo não é baixado: o backend só registra que ele existiu. */
+const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+
+const MEDIA_LABELS = {
+  image: "[Imagem]",
+  video: "[Vídeo]",
+  document: "[Documento]",
+  sticker: "[Figurinha]",
+  audio: "[Áudio]",
+} as const;
+
+type MediaKind = keyof typeof MEDIA_LABELS;
+
+/** Arquivo da mensagem, já sem os envelopes (efêmera, documento com legenda). */
+function mediaOf(message: WAMessage) {
+  const raw = message.message;
+  // Mídia de visualização única não é guardada.
+  if (raw?.viewOnceMessage || raw?.viewOnceMessageV2) return null;
+  const content = normalizeMessageContent(raw);
+  if (!content) return null;
+  for (const kind of Object.keys(MEDIA_LABELS) as MediaKind[]) {
+    const media = content[`${kind}Message`];
+    // Quem recebe o upsert já desembrulhou a mensagem: a marca fica na própria mídia.
+    if (media) {
+      return (media as any).viewOnce
+        ? null
+        : { kind, content, media: media as any };
     }
   }
-  return {
-    data: base64Audio,
-    mimetype,
-    filesize: fileSize,
-    filename: message.message.audioMessage.url ?? "",
+  return null;
+}
+
+/** Falha no download não derruba o webhook: a mensagem segue sem o arquivo. */
+async function downloadMedia(message: WAMessage) {
+  const found = mediaOf(message)!;
+  const file = {
+    data: "",
+    mimetype: (found.media.mimetype as string) || "application/octet-stream",
+    filesize: Number(found.media.fileLength ?? 0),
+    filename: (found.media.fileName as string) || "",
   };
+  if (file.filesize > MAX_MEDIA_BYTES) return file;
+  try {
+    const buffer = await downloadMediaMessage(
+      { ...message, message: found.content },
+      "buffer",
+      {},
+    );
+    file.data = buffer.toString("base64");
+    file.filesize = buffer.length;
+  } catch (error) {
+    log.warn(`Não foi possível baixar a mídia ${message.key.id}:`, error);
+  }
+  return file;
 }
 
 /**
@@ -83,17 +116,15 @@ async function formatMessage(
   message: WAMessage,
   sender: ResolvedSender,
 ): Promise<WhatsAppMessage> {
-  const from = revWhatsAppId(
-    (
-      message.message?.extendedTextMessage?.contextInfo?.participant ?? ""
-    ).split("@")[0],
-  );
-  const quote = !!message.message?.extendedTextMessage?.contextInfo
-    ? {
-        from: from,
-        id: message.message?.extendedTextMessage?.contextInfo?.stanzaId ?? "",
-      }
+  const found = mediaOf(message);
+  const contextInfo =
+    message.message?.extendedTextMessage?.contextInfo ??
+    found?.media.contextInfo;
+  const from = revWhatsAppId((contextInfo?.participant ?? "").split("@")[0]);
+  const quote = contextInfo?.stanzaId
+    ? { from: from, id: contextInfo.stanzaId as string }
     : undefined;
+  const isAudio = found?.kind === "audio";
   const isGroup = message.key.remoteJid?.includes("@g.us") ?? false;
   logger.debug("message", message);
   return {
@@ -102,17 +133,20 @@ async function formatMessage(
     pushName: message.pushName || undefined,
     id: message.key.id ?? "",
     timestamp: Math.floor(Number(message.messageTimestamp)).toString(),
-    type: message.message?.audioMessage ? "audio64" : "text",
+    type: isAudio ? "audio64" : (found?.kind ?? "text"),
     from_me: message.key.fromMe ?? false,
-    text: !!message.message?.audioMessage
+    text: isAudio
       ? {
           audio: await downloadMedia(message),
         }
       : {
-          body: message.message?.extendedTextMessage
-            ? (message.message.extendedTextMessage.text ?? "")
-            : (message.message?.conversation ?? ""),
+          body: found
+            ? ((found.media.caption as string) ?? "")
+            : (message.message?.extendedTextMessage?.text ??
+              message.message?.conversation ??
+              ""),
         },
+    media: found && !isAudio ? await downloadMedia(message) : undefined,
     context:
       isGroup || quote
         ? {
@@ -196,6 +230,92 @@ async function buildStatusChange(
   };
 }
 
+/** Texto e arquivos viram webhook; grupos e status ficam de fora. */
+export function isForwardable(message: WAMessage): boolean {
+  if (
+    message.status === 0 ||
+    !message.key.remoteJid ||
+    !message.key.id ||
+    message.key.remoteJid === "status@broadcast"
+  )
+    return false;
+  return !!(
+    mediaOf(message) ||
+    message.message?.extendedTextMessage?.text ||
+    message.message?.conversation
+  );
+}
+
+const HISTORY_BATCH_SIZE = 50;
+
+/**
+ * Repassa o histórico sincronizado, marcado com `history: true` para o backend
+ * só guardar (sem responder). Arquivo antigo vai só como marcador, sem baixar, e
+ * não se pede telefone de lid: seria uma mensagem nova para uma conversa velha.
+ */
+export async function historyHandler(
+  client: Model<any, any>,
+  waService: WhatsappService,
+  messages: WAMessage[],
+) {
+  await client.reload();
+  const webhookUrl = client.get("webHook") as string | null;
+  if (!webhookUrl) return;
+  const clientId = client.get("clientId") as string;
+  const forwardable = messages
+    .filter(isForwardable)
+    .filter((message) => !message.key.remoteJid?.endsWith("@g.us"))
+    .sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp));
+
+  for (let start = 0; start < forwardable.length; start += HISTORY_BATCH_SIZE) {
+    try {
+      const batch = [];
+      for (const message of forwardable.slice(start, start + HISTORY_BATCH_SIZE)) {
+        const sender = await waService.resolveSenderJid(getRawSenderJid(message));
+        const found = mediaOf(message);
+        const caption = found?.media.caption as string | undefined;
+        const source = found
+          ? {
+              ...message,
+              message: {
+                conversation: [MEDIA_LABELS[found.kind], caption]
+                  .filter(Boolean)
+                  .join(" "),
+              },
+            }
+          : message;
+        batch.push({
+          ...(await formatMessage(source as WAMessage, sender)),
+          history: true,
+        });
+      }
+      await deliverWebhook(clientId, webhookUrl, {
+        object: "whatsapp_web_account",
+        entry: [
+          {
+            id: clientId,
+            changes: [
+              {
+                field: "messages",
+                value: {
+                  messaging_product: "whatsapp",
+                  metadata: {
+                    display_phone_number: client.get("name") as string,
+                    phone_number_id: clientId,
+                  },
+                  messages: batch,
+                },
+              },
+            ],
+          },
+        ],
+      });
+    } catch (error) {
+      log.warn("Failed to notify webhook of history:", error);
+    }
+  }
+}
+
 export async function webhookHandler(
   client: Model<any, any>,
   waService: WhatsappService,
@@ -225,8 +345,13 @@ export async function webhookHandler(
       );
     }
     if (payload.entry[0].changes.length === 0) return true;
+    // O conteúdo dos arquivos vai em base64: fora do log.
     log.debug("Payload webhook: ", {
-      entry: payload.entry[0].changes,
+      entry: JSON.parse(
+        JSON.stringify(payload.entry[0].changes, (key, value) =>
+          key === "data" ? "[omitido]" : value,
+        ),
+      ),
       url: webhookUrl,
     });
     if (webhookUrl) {

@@ -3,6 +3,7 @@ import {
   checkNumber,
   getChat,
   getChats,
+  profilePictureUrl,
   sendMessage,
   setTyping,
 } from "../whatsapp_api";
@@ -226,7 +227,7 @@ async function getConnectedClient(clientId: unknown, res: Response) {
  *                   before sending. Can also be passed as a query parameter.
  *     responses:
  *       200:
- *         description: Message sent successfully (responds only after the send completes)
+ *         description: '{ id }' of the sent message, used by delivery/read statuses (responds only after the send completes)
  *       404:
  *         description: Client not found (code client_not_found)
  *       409:
@@ -272,7 +273,7 @@ router.post(
       }
 
       // Aguarda o envio para que quem chamou saiba se a mensagem saiu
-      await sendMessage(
+      const id = await sendMessage(
         client,
         chatId,
         message ?? null,
@@ -283,7 +284,7 @@ router.post(
         simulateTyping,
         fileName
       );
-      res.status(200).send("OK");
+      res.status(200).json({ id: id ?? null });
     } catch (err) {
       log.error(`Failed to send message: ${err}`);
       res
@@ -355,6 +356,48 @@ router.post("/chat/:chatId/typing", async (req: Request, res: Response) => {
     res.status(200).send("OK");
   } catch (err) {
     res.status(500).json({ error: `error updating typing state: ${err}` });
+  }
+});
+
+/**
+ * @swagger
+ * /api/message/chat/{chatId}/picture:
+ *   get:
+ *     tags: [Messages]
+ *     summary: Get the profile picture URL of a contact
+ *     parameters:
+ *       - in: query
+ *         name: clientId
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: path
+ *         name: chatId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: '{ url }, url is empty when there is no visible picture'
+ *       404:
+ *         description: Client not found (code client_not_found)
+ *       409:
+ *         description: Device disconnected (code device_disconnected)
+ *       503:
+ *         description: Device temporarily offline (code device_offline)
+ */
+router.get("/chat/:chatId/picture", async (req: Request, res: Response) => {
+  const client = await getConnectedClient(req.query.clientId, res);
+  if (!client) return;
+
+  try {
+    const url = await profilePictureUrl(
+      client,
+      getWhatsAppId(req.params.chatId),
+    );
+    res.status(200).json({ url });
+  } catch (err) {
+    res.status(500).json({ error: `error getting profile picture: ${err}` });
   }
 });
 

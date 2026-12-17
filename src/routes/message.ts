@@ -14,6 +14,7 @@ import { clients } from "../whatsapp_api";
 import ClientModel from "../models/client";
 import log from "../lib/logger";
 import { getWhatsAppId } from "../whatsapp_api/formatNumbers";
+import { sendStoredHistory } from "../whatsapp_api/webhook";
 
 const uploadDir = path.join(process.cwd(), "data/uploads");
 const upload = multer({ dest: uploadDir });
@@ -398,6 +399,45 @@ router.get("/chat/:chatId/picture", async (req: Request, res: Response) => {
     res.status(200).json({ url });
   } catch (err) {
     res.status(500).json({ error: `error getting profile picture: ${err}` });
+  }
+});
+
+/**
+ * @swagger
+ * /api/message/history:
+ *   post:
+ *     tags: [Messages]
+ *     summary: Send the stored history of the last 7 days to the webhook
+ *     description: History is only delivered when requested here.
+ *     parameters:
+ *       - in: query
+ *         name: clientId
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: '{ messages }, how many stored messages were sent'
+ *       404:
+ *         description: Client not found (code client_not_found)
+ *       409:
+ *         description: Device disconnected (code device_disconnected)
+ *       503:
+ *         description: Device temporarily offline (code device_offline)
+ */
+router.post("/history", async (req: Request, res: Response) => {
+  const client = await getConnectedClient(req.query.clientId, res);
+  if (!client) return;
+
+  try {
+    const messages = await sendStoredHistory(
+      client,
+      clients[req.query.clientId as string],
+    );
+    res.status(200).json({ messages });
+  } catch (err) {
+    log.error(`Failed to send history: ${err}`);
+    res.status(500).json({ error: `error sending history: ${err}` });
   }
 });
 

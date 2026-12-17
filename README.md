@@ -12,7 +12,7 @@ A Docker container that provides a RESTful API for WhatsApp Web, enabling easy i
 - 📁 Media support (images, documents, audio, video)
 - 🔄 Multiple client sessions support
 - 📊 Webhook notifications for incoming messages
-- 🕘 Recent history forwarding (last 7 days) after pairing or reconnecting
+- 🕘 Recent history (last 7 days), delivered to the webhook only when requested
 - 📝 Fully documented REST API with Swagger
 - 🐳 Easy Docker deployment
 - 🔒 Session persistence
@@ -145,10 +145,21 @@ any) in `text.body`. Audio comes in `text.audio` with `type: "audio64"`.
 #### History
 
 WhatsApp sends part of the chat history when a device is paired (and on some
-reconnections). Messages from the last 7 days are forwarded to the webhook with
-`history: true`, so your backend can store them **without replying**.
+reconnections). The server **only keeps it** (messages from the last 7 days) and
+sends nothing on its own. When a QR code is scanned, the webhook receives a
+`whatsapp_web_paired` change (never on a plain reconnection). Wait for WhatsApp to
+finish handing over the history (PCare waits one hour) and then call:
 
-- Sent in batches of up to 50 messages, oldest first within each sync.
+```
+POST /api/message/history?clientId=<clientId>
+```
+
+It returns `{ "messages": <count> }` and delivers the messages to the webhook with
+`history: true`, so your backend can store them **without replying**. Only what
+WhatsApp handed over since this version was running is available, and what is
+delivered is removed from the server.
+
+- Sent in batches of up to 50 messages, oldest first.
 - Group chats and status updates are not included.
 - Files are not downloaded: they arrive as `type: "text"` with a marker
   (`[Imagem]`, `[Vídeo]`, `[Documento]`, `[Figurinha]` or `[Áudio]`) followed by

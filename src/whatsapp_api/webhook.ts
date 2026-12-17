@@ -1,5 +1,6 @@
 import log from "../lib/logger";
-import { Model } from "@sequelize/core";
+import { Model, Op } from "@sequelize/core";
+import SyncedHistory from "../models/syncedHistory";
 import {
   WhatsAppChange,
   WhatsAppContact,
@@ -174,7 +175,9 @@ async function resolveMessages(
     const rawJid = getRawSenderJid(message);
     const sender = await waService.resolveSenderJid(rawJid);
     if (!sender.resolved) {
-      logger.warn(`Mensagem de lid ainda não resolvido, enviando marcada: ${rawJid}`);
+      logger.warn(
+        `Mensagem de lid ainda não resolvido, enviando marcada: ${rawJid}`,
+      );
       await waService.requestPhoneNumber(rawJid);
     }
     results.push({ message, sender });
@@ -248,44 +251,90 @@ export function isForwardable(message: WAMessage): boolean {
 
 const HISTORY_BATCH_SIZE = 50;
 
+const HISTORY_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+async function discardOldHistory() {
+  await SyncedHistory.destroy({
+    where: {
+      messageTimestamp: {
+        [Op.lt]: Math.floor(Date.now() / 1000) - HISTORY_MAX_AGE_SECONDS,
+      },
+    },
+  });
+}
+
 /**
- * Repassa o histórico sincronizado, marcado com `history: true` para o backend
- * só guardar (sem responder). Arquivo antigo vai só como marcador, sem baixar, e
- * não se pede telefone de lid: seria uma mensagem nova para uma conversa velha.
+ * Guarda o histórico que o celular mandou, sem avisar o backend: ele pede uma
+ * vez, um tempo depois do pareamento (ver `sendStoredHistory`). Arquivo antigo
+ * fica só como marcador, sem baixar.
  */
-export async function historyHandler(
+export async function storeHistory(
   client: Model<any, any>,
-  waService: WhatsappService,
   messages: WAMessage[],
 ) {
-  await client.reload();
-  const webhookUrl = client.get("webHook") as string | null;
-  if (!webhookUrl) return;
   const clientId = client.get("clientId") as string;
-  const forwardable = messages
+  const rows = messages
     .filter(isForwardable)
     .filter((message) => !message.key.remoteJid?.endsWith("@g.us"))
-    .sort((a, b) => Number(a.messageTimestamp) - Number(b.messageTimestamp));
-
-  for (let start = 0; start < forwardable.length; start += HISTORY_BATCH_SIZE) {
-    try {
-      const batch = [];
-      for (const message of forwardable.slice(start, start + HISTORY_BATCH_SIZE)) {
-        const sender = await waService.resolveSenderJid(getRawSenderJid(message));
-        const found = mediaOf(message);
-        const caption = found?.media.caption as string | undefined;
-        const source = found
-          ? {
-              ...message,
-              message: {
+    .map((message) => {
+      const found = mediaOf(message);
+      const caption = found?.media.caption as string | undefined;
+      const messageTimestamp = Number(message.messageTimestamp);
+      return {
+        clientId,
+        messageId: message.key.id as string,
+        messageTimestamp,
+        message: JSON.stringify({
+          key: message.key,
+          pushName: message.pushName,
+          messageTimestamp,
+          message: found
+            ? {
                 conversation: [MEDIA_LABELS[found.kind], caption]
                   .filter(Boolean)
                   .join(" "),
-              },
-            }
-          : message;
+              }
+            : message.message,
+        }),
+      };
+    });
+  await discardOldHistory();
+  if (rows.length) {
+    await SyncedHistory.bulkCreate(rows, { ignoreDuplicates: true });
+  }
+}
+
+/**
+ * Manda ao webhook o histórico guardado, marcado com `history: true` para o
+ * backend só registrar (sem responder). Não se pede telefone de lid: seria uma
+ * mensagem nova para uma conversa velha. Devolve quantas mensagens foram.
+ */
+export async function sendStoredHistory(
+  client: Model<any, any>,
+  waService: WhatsappService,
+): Promise<number> {
+  await client.reload();
+  const webhookUrl = client.get("webHook") as string | null;
+  if (!webhookUrl) return 0;
+  const clientId = client.get("clientId") as string;
+  await discardOldHistory();
+  const rows = await SyncedHistory.findAll({
+    where: { clientId },
+    order: [["messageTimestamp", "ASC"]],
+  });
+  const stored = rows.map(
+    (row) => JSON.parse(row.get("message") as string) as WAMessage,
+  );
+
+  for (let start = 0; start < stored.length; start += HISTORY_BATCH_SIZE) {
+    try {
+      const batch = [];
+      for (const message of stored.slice(start, start + HISTORY_BATCH_SIZE)) {
+        const sender = await waService.resolveSenderJid(
+          getRawSenderJid(message),
+        );
         batch.push({
-          ...(await formatMessage(source as WAMessage, sender)),
+          ...(await formatMessage(message, sender)),
           history: true,
         });
       }
@@ -310,10 +359,45 @@ export async function historyHandler(
           },
         ],
       });
+      // Carregado uma vez só: a fila de entrega passa a ser a dona do lote.
+      await SyncedHistory.destroy({
+        where: {
+          clientId,
+          messageId: batch.map((message) => message.id),
+        },
+      });
     } catch (error) {
       log.warn("Failed to notify webhook of history:", error);
     }
   }
+  return stored.length;
+}
+
+/** Avisa que um QR code foi lido: é quando o backend agenda a carga do histórico. */
+export async function notifyPaired(client: Model<any, any>) {
+  const webhookUrl = client.get("webHook") as string | null;
+  if (!webhookUrl) return;
+  const clientId = client.get("clientId") as string;
+  await deliverWebhook(clientId, webhookUrl, {
+    object: "whatsapp_web_account",
+    entry: [
+      {
+        id: clientId,
+        changes: [
+          {
+            field: "whatsapp_web_paired",
+            value: {
+              messaging_product: "whatsapp",
+              metadata: {
+                display_phone_number: client.get("name") as string,
+                phone_number_id: clientId,
+              },
+            },
+          },
+        ],
+      },
+    ],
+  });
 }
 
 export async function webhookHandler(
@@ -355,7 +439,11 @@ export async function webhookHandler(
       url: webhookUrl,
     });
     if (webhookUrl) {
-      await deliverWebhook(client.get("clientId") as string, webhookUrl, payload);
+      await deliverWebhook(
+        client.get("clientId") as string,
+        webhookUrl,
+        payload,
+      );
     }
   } catch (error) {
     log.warn("Failed to notify webhook of message:", error);
@@ -401,7 +489,10 @@ export async function handleLidMappingUpdate(
     ],
   };
   try {
-    log.debug("Payload webhook (lid_resolved): ", { entry: payload.entry[0].changes, url: webhookUrl });
+    log.debug("Payload webhook (lid_resolved): ", {
+      entry: payload.entry[0].changes,
+      url: webhookUrl,
+    });
     await deliverWebhook(client.get("clientId") as string, webhookUrl, payload);
   } catch (error) {
     log.warn("Failed to notify webhook of lid_resolved:", error);

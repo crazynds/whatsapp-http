@@ -4,7 +4,8 @@ import QRCode from "qrcode";
 import {
   webhookHandler,
   handleLidMappingUpdate,
-  historyHandler,
+  storeHistory,
+  notifyPaired,
 } from "./webhook";
 import log from "../lib/logger";
 import path from "path";
@@ -31,7 +32,10 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         try {
           await clientModel.save();
         } catch (ex) {
-          log.error(`Falha ao marcar client ${clientId} como desconectado:`, ex);
+          log.error(
+            `Falha ao marcar client ${clientId} como desconectado:`,
+            ex,
+          );
         }
         if (wh) {
           try {
@@ -78,7 +82,10 @@ export async function findClient(clientId: any, can_create: boolean = false) {
           log.error(`Falha ao limpar QR expirado do client ${clientId}:`, ex);
         }
       });
+      // Só há QR em pareamento novo: reconexão usa as credenciais guardadas.
+      let pairing = false;
       waService.onQrCode(async (qrCode: string) => {
+        pairing = true;
         clientModel.set({
           qrCode: await QRCode.toDataURL(qrCode),
           ready: false,
@@ -93,6 +100,12 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         await clientModel.save();
         log.info("Client initialized: " + clientId.toString());
         resolve(waService);
+        if (pairing) {
+          pairing = false;
+          await notifyPaired(clientModel).catch((error) =>
+            log.warn("Failed to notify webhook of pairing:", error),
+          );
+        }
       });
       waService.onCredentials(async (creds) => {
         clientModel.set({
@@ -129,7 +142,9 @@ export async function findClient(clientId: any, can_create: boolean = false) {
         // })
       });
       waService.onHistory(async (messages) => {
-        await historyHandler(clientModel, waService, messages);
+        await storeHistory(clientModel, messages).catch((error) =>
+          log.warn("Failed to store history:", error),
+        );
       });
       waService.onLidMapping(async (mapping) => {
         await handleLidMappingUpdate(clientModel, mapping);

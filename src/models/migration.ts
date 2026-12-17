@@ -3,6 +3,7 @@ import sequelize from "../lib/sequelize";
 import "./client";
 import "./lidMapping";
 import "./pendingWebhook";
+import "./syncedHistory";
 
 export default async function () {
   //await Client.sync({alter:true});
